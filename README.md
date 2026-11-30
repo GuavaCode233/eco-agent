@@ -1,21 +1,109 @@
-# Eco-Agent
+# 🖥️ Eco-Agent：Eco-Sensing 桌面能耗監測代理程式
 
-Eco-Sensing 專案的桌面能耗監測 Agent（Desktop Agent）。以 **Go** 實作的無人值守背景常駐程式，並行採集三條數位能耗感測路徑，寫入本機持久化佇列，再由四重觸發批次上傳到後端。
+![Go](https://img.shields.io/badge/Go-%2300ADD8.svg?style=flat&logo=go&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-0078D6?style=flat&logo=windows&logoColor=white)
+![macOS](https://img.shields.io/badge/macOS-000000?style=flat&logo=apple&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-07405E?style=flat&logo=sqlite&logoColor=white)
+![Status](https://img.shields.io/badge/Status-Active_Development-brightgreen)
 
-> 開發脈絡與規格見 [CLAUDE.md](CLAUDE.md)（單一任務脈絡，Claude Code 常駐讀取）；完整專案決策依據見 [docs/Eco-Sensing_專案context文件_v14.md](docs/)。
+> **無人值守的背景常駐程式：並行採集電腦使用、印表機、雲端儲存三條數位能耗感測路徑，寫入本機持久化佇列，再由四重觸發批次上傳到後端。**
 
-## 現階段狀態
+本 Repository 為 Eco-Sensing 系統「數位能耗監測」模組（Scope 2／Scope 3 Cat. 1）的**桌面 Agent（Go）**，其他元件見下方「相關 Repository」。
 
-| 路徑 | 內容 | 協定 | 狀態 |
-|------|------|------|------|
-| Step 0 | 地基：持久化佇列 + 配置 + 綁定 mock + 四重觸發上傳骨架 | — | ✅ |
-| Step 1（路徑 A） | 電腦使用（active/idle 分態、CPU 使用率、後端計算能耗） | HTTPS（mock） | ✅ |
-| Step 2（路徑 C） | 雲端儲存（真串 Google Drive API v3 + 持久化時間戳觸發） | HTTPS（mock） | ✅ |
-| Step 3（路徑 B） | 印表機（SNMP 輪詢歸戶 + 持久化時間戳觸發） | HTTPS（mock） | ✅ |
+## 🔗 相關 Repository (Related Repositories)
 
-> 三路徑一律走 HTTPS（v20 §4.4 **[D13]**，v0.20 起）：原「A／B 走 MQTT」之設計已廢止，Eco-Agent 不再連線 MQTT Broker、不需 MQTT client 依賴。理由為「後端回 200 才清佇列」在 MQTT 上不成立（PUBACK 由 Broker 而非後端發出），且撤銷（401/403）與配置版本號夾帶皆需 HTTP 回應語意。
+| Repository | 內容 |
+|------------|------|
+| [eco_sensing_app](https://github.com/GuavaCode233/eco_sensing_app) | 員工端 Flutter App：掃 Eco-Agent 綁定 QR、手動上傳用紙量 |
+| [eco_sensing_backend](https://github.com/UIE47061/eco_sensing_backend) | 後端 API（FastAPI + Supabase）：裝置綁定、集中配置、批次上傳端點、能耗與碳排換算 |
+| **eco-agent**（本 Repo） | Eco-Agent 桌面代理程式（Go）：收集電腦、印表機、雲端儲存用量並上傳 |
 
-後端尚未完成：綁定、集中配置、上傳端點/token 以常數／mock 替代；佇列、觸發、冪等、去識別化為真做。所有「等後端」處以標記標出（見下方清單）。`device_uuid`（§4.4.2，供日後索取 binding_code 時帶上、供後端 upsert `DEVICE` 列而非盲插）已真實落地，與佇列同一份 SQLite 持久化（非 mock）。
+> 各 Repository 的 README 未必與最新進度同步，系統規格以 App Repo 的 [專案 Context 文件](https://github.com/GuavaCode233/eco_sensing_app/tree/main/docs) 為準（本 Repo `docs/` 內的副本可能落後）。
+
+---
+
+## 📑 目錄
+
+- [相關 Repository](#-相關-repository-related-repositories)
+- [功能概述](#-功能概述-overview)
+- [開發進度](#-開發進度-current-progress)
+- [專案結構](#-專案結構-project-structure)
+- [建置與執行](#建置與執行)
+- [環境變數](#環境變數)
+- [路徑 C：Google Drive API 憑證設定](#路徑-cgoogle-drive-api-憑證設定6)
+- [路徑 B：個人專屬印表機 SNMP 設定](#路徑-b個人專屬印表機-snmp-設定2-step-3)
+- [三路徑合併驗證](#三路徑合併驗證2m--3m)
+- [上傳 payload 格式](#上傳-payload-格式v20-44-d12--d14)
+- [「等後端」標記清單](#等後端標記清單7--86)
+- [文件](#-文件-documentation)
+- [團隊與專題資訊](#-團隊與專題資訊-team)
+- [AI 使用聲明](#-ai-使用聲明-ai-usage-statement)
+
+---
+
+## 🧭 功能概述 (Overview)
+
+| 路徑 | 感測內容 | 感測方式 | 上送量值 |
+|------|----------|----------|----------|
+| A：電腦使用 | active／idle 時數、平均 CPU 使用率 | 固定區間輪詢（Windows `GetLastInputInfo`／macOS IOHID，CPU 用 `gopsutil`） | `pc_active_hours`、`pc_idle_hours`、`pc_avg_cpu_util`、`cpu_model` |
+| C：雲端儲存 | Google Drive 用量與垃圾桶用量 | Google Drive API v3，持久化時間戳到期判斷 | `drive_usage_gb`、`drive_trash_gb` |
+| B：印表機 | 個人專屬印表機的累計頁數 | SNMP v2c 輪詢，持久化時間戳到期判斷 | `printer_page_counter`、`printer_serial` |
+
+- **只送原始量**：Agent 不算能耗，能耗與碳排換算一律在後端完成。
+- **本機持久化佇列**：SQLite 單檔，關機或崩潰後資料仍在；後端回 200 才清除（at-least-once），每筆帶穩定事件 ID 供後端冪等去重。
+- **四重觸發上傳**：累積達量（主力）、關機／登出前 hook（兜底）、開機／喚醒後檢查（補送）、最長滯留時間（保底）。
+- **去識別化**：上傳只帶 `id_token`，不帶姓名、Email 或員工 ID。
+- **憑證保護**：Access／Refresh Token 存系統金鑰庫（Windows DPAPI／macOS Keychain），不寫純文字檔。
+- **傳輸**：三路徑一律走 HTTPS 直進後端 REST，不連線 MQTT Broker（v20 §4.4 [D13]）。
+
+---
+
+## 🚀 開發進度 (Current Progress)
+
+| 步驟 | 內容 | 狀態 |
+|------|------|------|
+| Step 0 | 地基：持久化佇列 + 配置 + 裝置綁定 + 四重觸發上傳骨架 | ✅ |
+| Step 1（路徑 A） | 電腦使用（active/idle 分態、CPU 使用率） | ✅ |
+| Step 2（路徑 C） | 雲端儲存（真串 Google Drive API v3 + 持久化時間戳觸發） | ✅ |
+| Step 3（路徑 B） | 印表機（SNMP 輪詢歸戶 + 持久化時間戳觸發） | ✅ |
+| Step 4 | 系統匣 UI：監督者迴圈、本機綁定 QR 網頁、系統匣、Windows 平台補齊 | 🟡 |
+| 後端串接 | 集中配置、索取綁定碼／領取 token／換發／解綁、批次上傳端點 | ✅ Agent 端已接，⬜ 待對真實 Supabase 執行個體跑通 |
+
+尚未完成：
+
+- [ ] 對真實 Supabase 執行個體跑通批次上傳驗證
+- [ ] 上傳回應夾帶配置版本號、版本不符再拉取（P2）
+- [ ] 企業端／IT 遠端撤銷他人裝置（待企業端認證定案）
+- [ ] macOS 平台補齊：關機／喚醒事件、開機自啟、正式通知 API（`TODO(platform)`）
+- [ ] 即時功耗覆蓋（Intel RAPL／Apple `powermetrics`），作為精度增強（已預留、未實作）
+
+> 串接細節見 [docs/Eco-Agent_後端串接進度表.md](docs/Eco-Agent_後端串接進度表.md)。未設定後端 base URL 的 demo 仍走 mock 綁定與 mock 上傳端點（`cmd/mock-ingest`），方便離線開發。
+
+---
+
+## 📂 專案結構 (Project Structure)
+
+```text
+cmd/
+├── eco-agent/          # 正式進入點（系統匣／-headless／-unbind）
+├── mock-ingest/        # 極簡 mock 上傳端點（可設定回 401/403 測撤銷）
+└── *-demo/             # 各步驟獨立 demo（見「各步驟獨立 demo」）
+internal/
+├── agent/              # 組裝三路徑 goroutine、佇列巡檢與上傳
+├── config/             # 集中配置（開機拉 sensor_config，失敗 fallback 本機常數）
+├── enroll/             # 裝置綁定、雙 token、解綁
+├── queue/              # SQLite 持久化佇列、事件 ID、持久化狀態（時間戳）
+├── sensors/
+│   ├── computer/       # 路徑 A
+│   ├── drive/          # 路徑 C
+│   └── printer/        # 路徑 B
+├── uploader/           # 打包、去識別化、四重觸發、批次上傳、撤銷自清
+├── platform/           # OS 差異：活動偵測、金鑰庫、關機事件、開機自啟、通知
+└── ui/                 # 系統匣、本機綁定網頁、綁定提醒
+docs/                   # Eco-Agent 規劃與後端串接文件
+```
+
+---
 
 ## 建置與執行
 
@@ -72,6 +160,25 @@ go run ./cmd/all-paths-demo         # 2.M + 3.M：A+C+B 三路徑齊跑，單一
 ```
 
 以 `ECO_AGENT_PROFILE=testing` 切換測試值（大幅縮短時間類參數，數分鐘內觀察完整流程）。
+
+```sh
+go run ./cmd/mock-ingest                                     # 本機 mock 上傳端點（預設回 200）
+ECO_AGENT_MOCK_RESPONSE_STATUS=401 go run ./cmd/mock-ingest  # 回 401，測撤銷自清
+```
+
+## 環境變數
+
+完整範本見 [`.env.example`](.env.example)。程式只讀環境變數，不直接讀 `.env` 檔；`.env` 已列入 `.gitignore`，切勿提交版控。
+
+| 環境變數 | 用途 |
+|----------|------|
+| `ECO_AGENT_PROFILE` | 設為 `testing` 時改用測試值（大幅縮短時間類參數） |
+| `ECO_AGENT_API_BASE_URL` | 後端 API base URL；未設時依 profile 取預設值（production 為已部署的後端，testing 為 `http://127.0.0.1:7860`） |
+| `ECO_AGENT_UPLOAD_URL` | 上傳端點覆寫，優先於 base URL，供本機 mock server／測試使用 |
+| `ECO_AGENT_QUEUE_PATH` | 佇列 SQLite 檔路徑；未設時落於使用者設定目錄下 `eco-agent/queue.db` |
+| `ECO_AGENT_MOCK_RESPONSE_STATUS` | 只有 `cmd/mock-ingest` 會讀：設為 `401`／`403` 測試撤銷自清 |
+| `GOOGLE_OAUTH_*` | 路徑 C 憑證，見下節 |
+| `ECO_AGENT_PRINTER_*` | 路徑 B 印表機設定，見「路徑 B」一節 |
 
 ## 路徑 C：Google Drive API 憑證設定（§6）
 
@@ -163,7 +270,7 @@ A（電腦，真實取樣）、C（雲端，有憑證就真串 Drive API）、B�
 
 ## 「等後端」標記清單（§7 / §8.6）
 
-暫以常數/mock 代替、日後要接後端的位置統一加標記，可 grep 一次列出：
+暫以常數/mock 代替、日後要接後端或補平台實作的位置統一加標記，可 grep 一次列出：
 
 ```sh
 grep -rn "TODO(backend)\|TODO(secrets)\|TODO(platform)\|MOCK:" --include="*.go" | grep -v _test.go
@@ -171,9 +278,60 @@ grep -rn "TODO(backend)\|TODO(secrets)\|TODO(platform)\|MOCK:" --include="*.go" 
 
 | 標記 | 含義 | 現有數量 |
 |------|------|---------|
-| `TODO(backend)` | 等後端 API 就緒才能替換（現剩：sensor_config 版本比對 P2、idle 閾值／印表機位址下發、即時功耗覆蓋） | 6 |
+| `TODO(backend)` | 等後端就緒才能替換（sensor_config 版本比對 P2、idle 閾值／印表機位址下發、即時功耗覆蓋） | 6 |
 | `TODO(secrets)` | 需人工填入的憑證（Google OAuth） | 4 |
-| `TODO(platform)` | 需補真實 OS 實作（金鑰庫 DPAPI/Keychain 等） | 2 |
-| `MOCK:` | 目前回傳假值的函式/常數（mock token、mock 端點、mock sampler、mock SNMP responder；未設 base URL 時的綁定／token 捷徑） | 14 |
+| `TODO(platform)` | 需補真實 OS 實作（macOS 關機／喚醒事件、開機自啟、正式通知 API、活動偵測精度） | 4 |
+| `MOCK:` | 回傳假值的函式/常數（mock token、mock 端點、mock sampler、mock SNMP responder、記憶體金鑰庫；未設 base URL 時的綁定／token 捷徑） | 14 |
 
-> 數量隨開發演進，以上為後端串接（進度表 #1–#7、6.1 Agent 端）完成時的快照；實際以 grep 結果為準。
+> 數量為 2026-11-30 的快照，實際以 grep 結果為準。
+
+---
+
+## 📚 文件 (Documentation)
+
+| 文件 | 內容 |
+|------|------|
+| [.claude/CLAUDE.md](.claude/CLAUDE.md) | Eco-Agent 開發脈絡與規格（Claude Code 常駐讀取） |
+| [Eco-Agent 系統匣 UI 規劃](docs/Eco-Agent_系統匣UI規劃.md) | Step 4：系統匣、綁定頁、提醒規則、平台補齊 |
+| [Eco-Agent 後端串接進度表](docs/Eco-Agent_後端串接進度表.md) | 後端／Agent 雙軌串接進度與端點形狀速查 |
+| [Eco-Agent 後端串接改動清單](docs/Eco-Agent_後端串接改動清單.md) | Agent 端為串接所做的改動 |
+| [Eco-Agent 後端串接手動測試檢查清單](docs/Eco-Agent_後端串接手動測試檢查清單.md) | 綁定、上傳、撤銷等手動測試步驟與結果 |
+| [Eco-Agent 後端串接需求清單（0910）](docs/Eco-Agent_後端串接需求清單_0910.md) | 早期後端需求清單（已由進度表取代） |
+| [專案 Context 文件（副本）](docs/Eco-Sensing_專案context文件_v33.md) | 全系統規格與決策記錄；最新版見 App Repo |
+
+---
+
+## 👥 團隊與專題資訊 (Team)
+
+本專案為大學畢業專題，團隊成員、學校與指導教授等資訊見 [eco_sensing_app 的 README](https://github.com/GuavaCode233/eco_sensing_app#-團隊與專題資訊-team)。
+
+---
+
+## 🤖 AI 使用聲明 (AI Usage Statement)
+
+### 一、開發過程中使用的 AI 工具
+
+本 Repository 在開發過程中使用了以下生成式 AI 工具作為輔助：
+
+| 工具 | 提供者 |
+|------|--------|
+| Claude / Claude Code | Anthropic |
+
+**使用範圍：**
+
+- **程式碼撰寫與重構**：產生、修改與重構 Go 程式碼（感測路徑、持久化佇列、上傳觸發、平台實作、系統匣 UI）。
+- **除錯與測試**：協助找出錯誤原因、撰寫單元測試與各步驟 demo。
+- **架構與規格討論**：討論系統設計與技術選型，整理規劃與後端串接文件。
+- **文件與文字潤飾**：撰寫與潤飾 README、技術文件與 commit message。
+
+**使用原則：**
+
+1. 所有 AI 產出的程式碼與文字，都經團隊成員審閱、修改與測試後才採用。
+2. 系統架構、設計決策與最終內容由團隊成員決定，並由團隊負完全責任。
+3. 未將企業機密、真實員工個人資料或任何憑證（API key、密碼、token）提供給 AI 工具。
+
+### 二、系統功能中使用的 AI
+
+Eco-Agent **本身不包含任何 AI 功能**：三條感測路徑只採集並上送原始量（時數、CPU 使用率、儲存用量、頁數計數），能耗與碳排由後端依固定公式與排放係數計算。
+
+Eco-Sensing 系統其他元件使用的 AI 技術（差旅單據辨識、廢棄物分類），見 [eco_sensing_app 的 AI 使用聲明](https://github.com/GuavaCode233/eco_sensing_app#-ai-使用聲明-ai-usage-statement)。
